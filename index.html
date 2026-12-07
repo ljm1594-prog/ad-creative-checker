@@ -746,27 +746,6 @@ async function getColumnBValues(token, spreadsheetId, sheetTitle){
   return (json.values || []).map(r => (r[0] || '').toString());
 }
 
-/* 탭 맨 위에서부터 내려가며 "처음 나오는 글자 블록"이 끝나는 위치를 찾음(모든 열 기준).
-   반환: { end0: 블록 마지막 행 다음 행(0-based, 글자가 하나도 없으면 0), blanks: 그 바로 아래 연속 빈 행 수 } */
-async function findTopContentBlockEnd(token, spreadsheetId, sheetTitle){
-  const res = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(sheetTitle)}`,
-    { headers:{'Authorization':'Bearer ' + token} }
-  );
-  if(!res.ok) throw new Error('시트 데이터 조회 실패: ' + (await res.text()));
-  const json = await res.json();
-  const values = json.values || [];
-  const filled = values.map(r => (r || []).some(v => (v == null ? '' : String(v)).trim() !== ''));
-  let i = 0;
-  while(i < filled.length && !filled[i]) i++;          // 맨 위 빈 행 건너뜀
-  if(i >= filled.length) return { end0: 0, blanks: 0 }; // 탭이 비어 있음
-  while(i < filled.length && filled[i]) i++;           // 첫 글자 블록 끝까지
-  const end0 = i;
-  while(i < filled.length && !filled[i]) i++;          // 그 아래 연속 빈 행
-  const blanks = i < filled.length ? i - end0 : Infinity; // 아래에 더 내용이 없으면 빈 행은 충분하다고 봄
-  return { end0, blanks };
-}
-
 /* 셀 배경색/테두리 등 서식만 복사(값은 안 건드림) — 소스가 대상보다 작으면 반복 타일링됨 */
 async function copyCellFormat(token, spreadsheetId, sheetId, source, destination){
   const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
@@ -849,7 +828,7 @@ function findInsertionPoint(colBValues, marker){
 }
 
 const SHEET_GAP_ROWS = 2; // 항목 사이에 띄우는 기본 빈 줄 수
-const SHEET_GAP_ROWS_OVERRIDE = { meta: 0, gfa: 0, bizboard: 3, daangn: 1 }; // 채널별로 다르게 띄우고 싶으면 여기서 재정의
+const SHEET_GAP_ROWS_OVERRIDE = { meta: 0, gfa: 0, bizboard: 3, daangn: 1, brand: 4 }; // 채널별로 다르게 띄우고 싶으면 여기서 재정의
 
 function getSheetGapRowsForChannel(channelKey){
   for(const [fieldKey, channels] of Object.entries(SHEET_GID_FIELD_MAP)){
@@ -905,9 +884,9 @@ function buildBrandSearchFormatRequests(sheetId, insertRow0, rows){
 
   const req = [];
   // 0) 삽입된 영역 전체(제목행~구분용 빈 줄)를 흰 배경·검정·보통 굵기·테두리 없음으로 초기화 — 위/아래 행 서식 상속 방지
-  req.push(cellReq(titleRow0, dataEnd0 + SHEET_GAP_ROWS, 1, 8, fmt(WHITE, BLACK, false), FIELDS));
+  req.push(cellReq(titleRow0, dataEnd0 + SHEET_GAP_ROWS_OVERRIDE.brand, 1, 8, fmt(WHITE, BLACK, false), FIELDS));
   req.push({ updateBorders:{
-    range:{ sheetId, startRowIndex:titleRow0, endRowIndex:dataEnd0 + SHEET_GAP_ROWS, startColumnIndex:1, endColumnIndex:8 },
+    range:{ sheetId, startRowIndex:titleRow0, endRowIndex:dataEnd0 + SHEET_GAP_ROWS_OVERRIDE.brand, startColumnIndex:1, endColumnIndex:8 },
     top:{style:'NONE'}, bottom:{style:'NONE'}, left:{style:'NONE'}, right:{style:'NONE'}, innerHorizontal:{style:'NONE'}, innerVertical:{style:'NONE'}
   }});
   // 1) 행사 제목 셀
@@ -992,7 +971,7 @@ function buildBizboardMergeRequests(sheetId, insertRow0, rows){
    배경색/테두리까지 이미 다 직접 지정하는 경우, "밀려난 원래 항목"에서 서식(+병합 상태)을 그대로 복사해오면
    그 원래 항목의 병합 범위가 새로 들어간 행 개수와 다를 때 병합 경계가 어긋나면서 바로 아래 있던 기존
    블록까지 같이 깨지는 문제가 있었음(항목 개수가 매번 달라지는 GFA 통합 표에서 실제로 발생) */
-async function appendRowsToSheetTabByGid(spreadsheetId, gid, rows, buildMergeRequests, transformRows, headerMarker, gapRows, skipFormatCopy, forceInsertAtTop, leadingBlankRows, formatSourceRow0, topBlockGapRows){
+async function appendRowsToSheetTabByGid(spreadsheetId, gid, rows, buildMergeRequests, transformRows, headerMarker, gapRows, skipFormatCopy, forceInsertAtTop, leadingBlankRows, formatSourceRow0, fixedInsertRow){
   if(gapRows == null) gapRows = SHEET_GAP_ROWS;
   if(leadingBlankRows == null) leadingBlankRows = 0;
   const token = await getGoogleAccessToken();
@@ -1013,22 +992,10 @@ async function appendRowsToSheetTabByGid(spreadsheetId, gid, rows, buildMergeReq
   // 매번 새 제목+헤더+데이터를 맨 위에 통째로 새로 만들어 넣는 방식으로 바꿈.
   // leadingBlankRows가 있으면 그 삽입 지점(insertStart0)과 실제 제목행이 시작되는 자리(insertRow0)가
   // 갈라짐 — 그 사이(insertStart0~insertRow0)는 빈 여백 행으로 남음
-  // topBlockGapRows(숫자 N)가 주어지면 탭 맨 위에서부터 내려가며 처음 나오는 글자 블록의 마지막 행을 찾고,
-  // 그 아래 N줄을 비운 뒤 N+1번째 줄에 끼워 넣음(기존 내용은 아래로 밀림). 이미 있던 빈 줄은 재사용하고
-  // 모자란 만큼만 여백 행으로 추가 삽입 — 브랜드검색, 2026-12-07 사용자 지정(N=4 → 5번째 줄)
-  let insertStart0;
-  if(topBlockGapRows != null){
-    const { end0, blanks } = await findTopContentBlockEnd(token, spreadsheetId, sheetTitle);
-    if(end0 === 0){
-      insertStart0 = 0;
-    }else{
-      const reuse = Math.min(blanks, topBlockGapRows);
-      insertStart0 = end0 + reuse;
-      leadingBlankRows += topBlockGapRows - reuse;
-    }
-  }else{
-    insertStart0 = forceInsertAtTop ? 0 : findInsertionPoint(await getColumnBValues(token, spreadsheetId, sheetTitle), headerMarker);
-  }
+  // fixedInsertRow(1부터 세는 행 번호)가 주어지면 항상 그 행에 끼워 넣음(기존 내용은 아래로 밀림)
+  // — 브랜드검색: 11행부터 채우고 그 아래 빈 줄 4칸(2026-12-07 사용자 지정)
+  const insertStart0 = fixedInsertRow != null ? fixedInsertRow - 1
+    : forceInsertAtTop ? 0 : findInsertionPoint(await getColumnBValues(token, spreadsheetId, sheetTitle), headerMarker);
   const insertRow0 = insertStart0 + leadingBlankRows;
 
   // 실제 들어갈 행 번호를 알아야만 만들 수 있는 값(예: =LEN(C12) 같은 수식)이 있으면 여기서 교체
@@ -1103,7 +1070,7 @@ async function appendRowsToSheetTabByGid(spreadsheetId, gid, rows, buildMergeReq
   return insertRow0 + 1; // 실제로 들어간 시작 행 번호(1-based) — 완료 표시에 씀
 }
 
-function wireGoogleSheetExportBtn(btn, getRows, title, buildMergeRequests, transformRows, forceInsertAtTop, leadingBlankRows, skipFormatCopy, formatSourceRow0, topBlockGapRows){
+function wireGoogleSheetExportBtn(btn, getRows, title, buildMergeRequests, transformRows, forceInsertAtTop, leadingBlankRows, skipFormatCopy, formatSourceRow0, fixedInsertRow){
   btn.addEventListener('click', async ()=>{
     const orig = btn.textContent;
     btn.disabled = true;
@@ -1115,7 +1082,7 @@ function wireGoogleSheetExportBtn(btn, getRows, title, buildMergeRequests, trans
       const gapRows = getSheetGapRowsForChannel(currentChannel);
       const spreadsheetId = (localStorage.getItem('google_spreadsheet_id') || DEFAULT_GOOGLE_SHEET_ID).trim();
       if(gid && spreadsheetId){
-        const startRow = await appendRowsToSheetTabByGid(spreadsheetId, gid, rows, buildMergeRequests, transformRows, headerMarker, gapRows, !!skipFormatCopy, forceInsertAtTop, leadingBlankRows, formatSourceRow0, topBlockGapRows);
+        const startRow = await appendRowsToSheetTabByGid(spreadsheetId, gid, rows, buildMergeRequests, transformRows, headerMarker, gapRows, !!skipFormatCopy, forceInsertAtTop, leadingBlankRows, formatSourceRow0, fixedInsertRow);
         btn.textContent = `완료! (${startRow}행부터)`;
       }else{
         await exportRowsToGoogleSheet(rows, title);
@@ -1340,8 +1307,8 @@ function renderForm(){
     // 새로 생기면서 그 글자를 "처음 나오는 PC"로 잘못 찾아, 두 번째 내보내기부터 직전 항목의
     // 헤더 행과 데이터 행 사이로 새 항목이 끼어드는 문제가 있었음. GFA/gdemand와 같이 매번
     // 맨 위(0행)에 통째로 새로 꽂아 넣는 방식으로 통일함.
-    // 맨 위 글자 블록의 마지막 행 아래 4줄을 비우고 5번째 줄에 끼워 넣음(topBlockGapRows=4), 서식은 템플릿 복사 대신 buildBrandSearchFormatRequests가 HEX로 직접 지정
-    wireGoogleSheetExportBtn(exportBtn, ()=>{ ensureBrandEventName(cfg); return generateBrandSearchRows(cfg); }, `${cfg.label} 소재`, buildBrandSearchFormatRequests, applyBrandSearchCountFormulas, false, 0, true, null, 4);
+    // 항상 11행에 끼워 넣고 그 아래 빈 줄 4칸(fixedInsertRow=11, 빈 줄 수는 SHEET_GAP_ROWS_OVERRIDE.brand), 서식은 템플릿 복사 대신 buildBrandSearchFormatRequests가 HEX로 직접 지정
+    wireGoogleSheetExportBtn(exportBtn, ()=>{ ensureBrandEventName(cfg); return generateBrandSearchRows(cfg); }, `${cfg.label} 소재`, buildBrandSearchFormatRequests, applyBrandSearchCountFormulas, false, 0, true, null, 11);
     appendBtnRow(area, copyBtn, exportBtn);
   }
 
